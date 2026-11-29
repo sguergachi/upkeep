@@ -164,6 +164,8 @@ def window(qapp, monkeypatch):
     monkeypatch.setattr(app, "get_obsolete_packages", lambda: [])
     monkeypatch.setattr(app, "sync_db_output", lambda names: "")
     w = app.UpdateWindow(_updates(), {}, None)
+    # Existing UI tests exercise the post-confirmation flow.
+    monkeypatch.setattr(w, "_confirm_full_upgrade", lambda *a: True)
     w.resize(1280, 800)
     w.show()
     qapp.processEvents()
@@ -418,14 +420,8 @@ class TestWindow:
         qapp.processEvents()
         assert seen == [["old-pkg"]]
 
-    def test_dependency_failure_skip_updates_the_rest(
-            self, window, qapp, monkeypatch):
-        # The reported case: the new konsole breaks a dependency of an
-        # installed package, so the whole transaction is refused. This
-        # must be seamless: no dialog, the blocker is dropped and the
-        # rest restart on their own.
-        monkeypatch.setattr(app, "QMessageBox", _RecordingBox)
-        _RecordingBox.shown = []
+    def test_repository_failure_never_skips_the_blocking_package(
+            self, window, qapp):
         window._safe_names = ["konsole", "aur-pkg", "kpackage"]
         out = (":: installing konsole (2-1) breaks dependency "
                "'konsole<2' required by gaze-bin\n"
@@ -433,12 +429,9 @@ class TestWindow:
                "(could not satisfy dependencies)")
         window._on_update_done(False, out)
         qapp.processEvents()
-        assert _RecordingBox.shown == []  # seamless: nothing to click
-        assert window._updating is True
-        assert window._runner.packages == ["aur-pkg", "kpackage"]
-        assert window._runner.kwargs.get("ignore") == ["konsole"]
-        assert "konsole" not in window._model.checked_names()
-        assert window._safe_names == ["aur-pkg", "kpackage"]
+        assert not window._updating
+        assert window._runner is None
+        assert "konsole" in window._model.checked_names()
 
     def test_locked_pair_updates_together_when_requirer_unselected(
             self, window, qapp, monkeypatch):
@@ -457,7 +450,7 @@ class TestWindow:
         qapp.processEvents()
         assert _RecordingBox.shown == []  # seamless: nothing to click
         assert window._updating is True
-        assert window._runner.packages == ["konsole", "aur-pkg", "kpackage"]
+        assert window._safe_names == ["konsole", "aur-pkg", "kpackage"]
         assert "aur-pkg" in window._model.checked_names()
 
     def test_pulled_breaker_pair_joins_the_run(
@@ -482,42 +475,15 @@ class TestWindow:
         qapp.processEvents()
         assert _RecordingBox.shown == []
         assert window._updating is True
-        assert set(window._runner.packages) == {
-            "konsole", "kpackage", "nvidia-utils", "lib32-nvidia-utils"}
+        assert set(window._runner.kwargs["repo_targets"]) == {
+            "nvidia-utils", "lib32-nvidia-utils"}
         assert window._auto_added == {
             "nvidia-utils", "lib32-nvidia-utils"}
         # The status line names what joined, so the restart is explained.
         assert "with: lib32-nvidia-utils, nvidia-utils" in window._status_full
 
-    def test_pullers_are_skipped_when_pair_cannot_join(
-            self, window, qapp, monkeypatch):
-        # Joining the pair was already tried and still failed: the
-        # selected packages that depend on the breaker wait with it.
-        monkeypatch.setattr(app, "QMessageBox", _RecordingBox)
-        _RecordingBox.shown = []
-        monkeypatch.setattr(app, "sync_db_output",
-                            lambda names: TestWindow.SI_TEXT)
-        window._auto_added = {"nvidia-utils", "lib32-nvidia-utils"}
-        window._model.uncheck_names(["aur-pkg"])
-        window._safe_names = ["konsole", "kpackage"]
-        out = (":: installing nvidia-utils (620.73.04-1) breaks dependency "
-               "'nvidia-utils=620.70.06' required by lib32-nvidia-utils\n"
-               "error: failed to prepare transaction "
-               "(could not satisfy dependencies)")
-        window._on_update_done(False, out)
-        qapp.processEvents()
-        assert _RecordingBox.shown == []
-        assert window._updating is True
-        assert window._runner.packages == ["kpackage"]
-        assert window._runner.kwargs.get("ignore") == ["konsole"]
-
-    def test_locked_pair_chain_together_then_skip(
-            self, window, qapp, monkeypatch):
-        # First failure pulls the companion in; if the pair still cannot
-        # move (repos out of sync), the next failure drops both and the
-        # rest proceed — still without a single dialog.
-        monkeypatch.setattr(app, "QMessageBox", _RecordingBox)
-        _RecordingBox.shown = []
+    def test_locked_pair_chain_stops_if_full_upgrade_still_fails(
+            self, window, qapp):
         window._model.uncheck_names(["aur-pkg"])
         window._safe_names = ["konsole", "kpackage"]
         out = (":: installing konsole (2-1) breaks dependency "
@@ -525,33 +491,12 @@ class TestWindow:
                "error: failed to prepare transaction "
                "(could not satisfy dependencies)")
         window._on_update_done(False, out)
-        qapp.processEvents()
-        assert window._runner.packages == ["konsole", "aur-pkg", "kpackage"]
-        window._safe_names = ["konsole", "aur-pkg", "kpackage"]
+        assert window._safe_names == ["konsole", "aur-pkg", "kpackage"]
         window._on_update_done(False, out)
         qapp.processEvents()
-        assert _RecordingBox.shown == []
-        assert window._updating is True
-        assert window._runner.packages == ["kpackage"]
-        assert window._runner.kwargs.get("ignore") == ["aur-pkg", "konsole"]
-
-    def test_locked_pair_both_selected_are_both_skipped(
-            self, window, qapp, monkeypatch):
-        # Both halves selected and still refused (repos out of sync):
-        # skipping only one would fail again on the other, so both wait.
-        monkeypatch.setattr(app, "QMessageBox", _RecordingBox)
-        _RecordingBox.shown = []
-        window._safe_names = ["konsole", "aur-pkg", "kpackage"]
-        out = (":: installing konsole (2-1) breaks dependency "
-               "'konsole<2' required by aur-pkg\n"
-               "error: failed to prepare transaction "
-               "(could not satisfy dependencies)")
-        window._on_update_done(False, out)
-        qapp.processEvents()
-        assert window._updating is True
-        assert window._runner.packages == ["kpackage"]
-        assert "konsole" not in window._model.checked_names()
-        assert "aur-pkg" not in window._model.checked_names()
+        assert not window._updating
+        assert window._runner is None
+        assert "konsole" in window._model.checked_names()
 
     def test_dependency_failure_with_nothing_left_keeps_everything(
             self, window, qapp, monkeypatch):
@@ -614,11 +559,12 @@ class TestWindow:
                "'opencv<5.1' required by gaze-bin\n")
         cmd = window._manual_fix_command("dependency", ["opencv"], out)
         assert "--overwrite" not in cmd
-        assert "pacman -S opencv" in cmd
+        assert "pacman -Syu opencv" in cmd
 
-    def test_manual_fix_command_file_conflict_uses_overwrite(self, window):
+    def test_manual_fix_command_file_conflict_does_not_force_overwrite(self, window):
         cmd = window._manual_fix_command("file-conflict", ["pkg"], "")
-        assert "--overwrite" in cmd
+        assert "--overwrite" not in cmd
+        assert "pacman -Syu" in cmd
 
     def test_aur_build_status_shows_count(self, window):
         window._aur_total = 3
@@ -628,30 +574,6 @@ class TestWindow:
         assert "AUR 1 of 3" in window._status_full
         window._on_build_started("aur-b")
         assert "AUR 2 of 3" in window._status_full
-
-    def test_reticking_a_skipped_package_runs_it_again(
-            self, window, qapp, monkeypatch):
-        # The way back: a skipped row stays in the list, so ticking it
-        # again puts it back in the run — and a success must not keep
-        # calling it skipped.
-        monkeypatch.setattr(app, "QMessageBox", _RecordingBox)
-        _RecordingBox.shown = []
-        window._safe_names = ["konsole", "kpackage"]
-        out = (":: installing konsole (2-1) breaks dependency "
-               "'konsole<2' required by gaze-bin\n"
-               "error: failed to prepare transaction "
-               "(could not satisfy dependencies)")
-        window._on_update_done(False, out)
-        qapp.processEvents()
-        assert window._runner.kwargs.get("ignore") == ["konsole"]
-        window._model.check_names(["konsole"])
-        window.start_update()
-        assert window._runner.packages == ["konsole", "aur-pkg", "kpackage"]
-        assert not window._runner.kwargs.get("ignore")
-        monkeypatch.setattr(app, "verify_upgraded", lambda expected: [])
-        window._on_update_done(True, "")
-        assert "konsole" not in window._status_full
-        assert window._ignored_names == set()
 
     def test_unknown_progress_creates_row(self, window):
         n0 = window._model.rowCount()
@@ -1825,6 +1747,59 @@ class _RecordingBox:
 
     def clickedButton(self):
         return self._btn
+
+
+class TestUpgradeConfirmation:
+    @pytest.mark.parametrize("retry, approve", [(False, False), (False, True),
+                                                (True, False), (True, True)])
+    def test_shows_full_repository_scope_before_starting(
+            self, window, monkeypatch, retry, approve):
+        window._model.uncheck_names(["kpackage"])
+        method = app.UpdateWindow._confirm_full_upgrade.__get__(window)
+        monkeypatch.setattr(window, "_confirm_full_upgrade", method)
+        seen = []
+
+        def exec_box(box):
+            assert window._runner is None and window._single is None
+            assert box.defaultButton().text() == "Cancel"
+            seen.append((box.text(), box.informativeText()))
+            button = "Upgrade system" if approve else "Cancel"
+            # Expose the exact button the operator chose.
+            monkeypatch.setattr(app.QMessageBox, "clickedButton",
+                                lambda *_: next(b for b in box.buttons()
+                                               if b.text() == button))
+            return 0
+
+        monkeypatch.setattr(app.QMessageBox, "exec", exec_box)
+        if retry:
+            window._on_row_action("konsole")
+        else:
+            window._update_btn.click()
+
+        assert len(seen) == 1
+        summary, packages = seen[0]
+        assert "outside your selection" in summary
+        assert "konsole" in packages and "kpackage" in packages
+        assert ("aur-pkg" in packages) is not retry
+        assert "evil" not in packages
+        runner = window._single if retry else window._runner
+        assert (runner is not None) is approve
+        if approve:
+            assert runner.kwargs["repo_targets"] == (["konsole"] if retry else [])
+            assert runner.kwargs["aur_targets"] == ([] if retry else ["aur-pkg"])
+
+    def test_db_refresh_never_skips_repository_packages(self, window):
+        window._model.uncheck_names(["konsole"])
+        window.start_update(ignore=["konsole"])
+        assert window._runner is None
+        assert "Resolve the repository conflict" in window._status_full
+
+    def test_aur_failure_can_be_excluded_from_retry(self, window):
+        window._model.uncheck_names(["aur-pkg"])
+        window.start_update(ignore=["aur-pkg"])
+        assert window._runner.kwargs["aur_targets"] == []
+        assert window._safe_names == ["konsole", "kpackage"]
+        assert window._ignored_names == {"aur-pkg"}
 
 
 class TestFailureDialog:

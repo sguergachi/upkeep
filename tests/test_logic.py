@@ -6,6 +6,7 @@ import pytest
 from conftest import load_app
 
 app = load_app("app_logic")
+_run_update = app.UpdateRunner.run
 
 
 class TestStripVersion:
@@ -355,36 +356,50 @@ class TestScanStopHook:
 
 
 class TestRunnerCommands:
-    def test_explicit_names_refresh_sync_dbs(self, monkeypatch):
+    @pytest.mark.parametrize("helper", ["paru", "yay"])
+    def test_full_repo_upgrade_precedes_targeted_aur_command(self, helper, monkeypatch):
         monkeypatch.setattr(app.shutil, "which", lambda n: n == "sudo")
-        r = app.UpdateRunner("paru", ["fzf", "konsole"])
-        assert "-Sy" in r._cmd and "-Syu" not in r._cmd
-        r._cleanup()
-        r = app.UpdateRunner(None, ["fzf"])
-        assert r._cmd[:4] == ["sudo", "-A", "pacman", "-Sy"]
-        assert "SUDO_ASKPASS" in r._child_env()
-        r._cleanup()
+        r = app.UpdateRunner(helper, aur_targets=["aur-pkg"])
+        try:
+            assert r._cmd[:4] == ["sudo", "-A", "pacman", "-Syu"]
+            assert "--ignore" not in r._cmd
+            assert r._aur_cmd[:6] == [helper, "--sudoflags", "-A", "-S",
+                                      "--aur", "--noconfirm"]
+            assert r._aur_cmd[-2:] == ["--", "aur-pkg"]
+        finally:
+            r._cleanup()
 
-    def test_ignore_flags_reach_pacman_and_helper(self, monkeypatch):
+    def test_repo_retry_keeps_full_upgrade_flag(self, monkeypatch):
         monkeypatch.setattr(app.shutil, "which", lambda n: n == "sudo")
-        r = app.UpdateRunner(None, ["fzf", "konsole"], ignore=["konsole"])
-        assert "--ignore" in r._cmd
-        assert r._cmd[r._cmd.index("--ignore") + 1] == "konsole"
-        r._cleanup()
-        r = app.UpdateRunner("paru", ["fzf"], ignore=["fzf", "konsole"])
-        pairs = [r._cmd[i + 1] for i, a in enumerate(r._cmd)
-                 if a == "--ignore"]
-        assert pairs == ["fzf", "konsole"]
-        r._cleanup()
+        r = app.UpdateRunner(None, repo_targets=["fzf"])
+        try:
+            assert r._cmd == ["sudo", "-A", "pacman", "-Syu",
+                              "--noconfirm", "--", "fzf"]
+            assert r._aur_cmd is None
+        finally:
+            r._cleanup()
 
-    def test_full_upgrade_unchanged(self, monkeypatch):
-        monkeypatch.setattr(app.shutil, "which", lambda n: n == "sudo")
-        r = app.UpdateRunner("paru", None)
-        assert "-Syu" in r._cmd
-        r._cleanup()
-        r = app.UpdateRunner(None, None)
-        assert r._cmd[:3] == ["sudo", "-A", "pacman"]
-        r._cleanup()
+    @pytest.mark.parametrize("repo_ok, cancel, expect_aur", [
+        (True, False, True), (False, False, False), (True, True, False),
+    ])
+    def test_aur_runs_only_after_successful_uncancelled_repo_upgrade(
+            self, repo_ok, cancel, expect_aur, monkeypatch):
+        # The real worker body, with command execution replaced below.
+        r = app.UpdateRunner("paru", aur_targets=["aur-pkg"])
+        calls, results = [], []
+        def fake_command(argv, lines):
+            calls.append(argv)
+            if len(calls) == 1:
+                if cancel:
+                    r.terminate()
+                return repo_ok
+            return True
+        monkeypatch.setattr(r, "_run_command", fake_command)
+        r.done.connect(lambda ok, log: results.append((ok, log)))
+        _run_update(r)
+        assert calls == ([r._cmd, r._aur_cmd] if expect_aur else [r._cmd])
+        assert results[0][0] is expect_aur
+        assert r._askpass is None
 
 
 class TestAskpass:
@@ -447,16 +462,16 @@ class TestAskpass:
         assert r._cmd[:2] == ["pkexec", "pacman"]
         assert r._askpass is None
         assert "SUDO_ASKPASS" not in r._child_env()
-        r = app.UpdateRunner(None, ["pkg"])
+        r = app.UpdateRunner(None, repo_targets=["pkg"])
         self._cleanup_later.append(r)
         assert r._cmd[:2] == ["pkexec", "pacman"]
         assert r._askpass is None
 
     def test_update_runner_no_helper_uses_sudo(self):
-        r = app.UpdateRunner(None, ["fzf"])
+        r = app.UpdateRunner(None, repo_targets=["fzf"])
         self._cleanup_later.append(r)
         assert r._cmd[0] == "sudo" and "-A" in r._cmd[:3]
-        assert r._cmd[2:4] == ["pacman", "-Sy"]
+        assert r._cmd[2:4] == ["pacman", "-Syu"]
 
     def test_pkexec_tty_error_classifies_cancelled(self):
         kind = app.classify_update_failure(

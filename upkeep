@@ -35,6 +35,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 
 from PyQt6.QtCore import Qt, QAbstractListModel, QByteArray, QEvent, QModelIndex, QObject, QProcess, QRect, QRectF, QSize, QThread, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QBrush, QColor, QCursor, QDesktopServices, QFont, QFontMetrics, QIcon, QPainter, QPainterPath, QPalette, QPen, QPixmap, QTextDocument
@@ -1746,8 +1747,8 @@ def is_log_noise(line: str) -> bool:
 
 
 def scan_installed_for_compromise(
-    on_progress: None | (callable[[int, int, str], None]) = None,
-    should_stop: None | (callable[[], bool]) = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> list[dict]:
     """Scan all explicitly installed packages for supply-chain compromise.
 
@@ -2944,43 +2945,32 @@ class UpdateRunner(QThread):
     conflict         = pyqtSignal(str, str)        # pkg, path: file conflict
     done             = pyqtSignal(bool, str)       # success, last output lines
 
-    def __init__(self, aur_helper: str | None, packages: list[str] | None = None,
-                 overwrite: str | None = None,
-                 ignore: list[str] | None = None) -> None:
+    def __init__(self, aur_helper: str | None, *,
+                 overwrite: str | None = None, aur_targets: list[str] | None = None,
+                 repo_targets: list[str] | None = None) -> None:
         super().__init__()
         self._askpass: str | None = None
         self._proc: subprocess.Popen | None = None
         self._killed = False
+        self.repo_completed = False
 
+        # Keep the repository transaction whole. Never translate UI
+        # checkboxes into -Sy targets or --ignore for repository packages.
         extra = ["--overwrite", overwrite] if overwrite else []
-        # Skipped packages stay at their current version even when another
-        # package in the transaction would pull their upgrade in.
-        for name in dict.fromkeys(ignore or []):
-            if name:
-                extra += ["--ignore", name]
-        # Explicit package lists MUST refresh the sync DBs (-Sy): a bare
-        # `-S pkg` installs whatever version the on-disk DBs hold, which
-        # silently reinstalls the OLD version when the DBs are stale
-        # (exit code 0, nothing upgraded, packages reappear next open).
-        prompt = "Enter sudo password to install updates:"
-        if aur_helper:
-            self._askpass = make_askpass_script(prompt)
-            if packages:
-                self._cmd = [aur_helper, "--sudoflags", "-A", "-Sy", *packages, "--noconfirm", *extra]
-            else:
-                self._cmd = [aur_helper, "--sudoflags", "-A", "-Syu", "--noconfirm", *extra]
-        elif shutil.which("sudo"):
-            self._askpass = make_askpass_script(prompt)
-            if packages:
-                self._cmd = ["sudo", "-A", "pacman", "-Sy", *packages, "--noconfirm", *extra]
-            else:
-                self._cmd = ["sudo", "-A", "pacman", "-Syu", "--noconfirm", *extra]
-        else:
-            # No sudo on the system: pkexec is the only way to authenticate.
-            if packages:
-                self._cmd = ["pkexec", "pacman", "-Sy", *packages, "--noconfirm", *extra]
-            else:
-                self._cmd = ["pkexec", "pacman", "-Syu", "--noconfirm", *extra]
+        use_sudo = shutil.which("sudo")
+        if use_sudo or (aur_helper and aur_targets):
+            self._askpass = make_askpass_script(
+                "Enter sudo password to install updates:")
+        prefix = ["sudo", "-A"] if use_sudo else ["pkexec"]
+        self._cmd = [*prefix, "pacman", "-Syu", "--noconfirm", *extra,
+                     "--", *(repo_targets or [])]
+        # Selected AUR packages are a second phase. Fail closed if the
+        # repository upgrade fails; the helper must not refresh DBs again.
+        self._missing_helper = bool(aur_targets and not aur_helper)
+        self._aur_cmd = (
+            [aur_helper, "--sudoflags", "-A", "-S", "--aur",
+             "--noconfirm", *extra, "--", *aur_targets]
+            if aur_helper and aur_targets else None)
 
     def _child_env(self) -> dict:
         """Environment for the child process, exporting SUDO_ASKPASS."""
@@ -2990,24 +2980,43 @@ class UpdateRunner(QThread):
         return env
 
     def run(self) -> None:
-        env = self._child_env()
+        lines: list[str] = []
+        success = False
+        try:
+            if self._missing_helper:
+                lines.append("No AUR helper is available for the selected updates.")
+            elif not self._killed:
+                self.line.emit("Upgrading repository packages…")
+                success = self._run_command(self._cmd, lines)
+                self.repo_completed = success
+                if success and self._aur_cmd and not self._killed:
+                    self.line.emit("Updating selected AUR packages…")
+                    success = self._run_command(self._aur_cmd, lines)
+        finally:
+            self._cleanup()
+        if self._killed:
+            lines.append("Cancelled by user.")
+        self.done.emit(success and not self._killed, "\n".join(lines[-80:]))
 
+    def _run_command(self, command: list[str], lines: list[str]) -> bool:
+        if self._killed:
+            return False
+        env = self._child_env()
         # Use a pty so paru/pacman think they're writing to a terminal and
         # flush output per line rather than buffering to the pipe.
         master_fd, slave_fd = pty.openpty()
         try:
             proc = subprocess.Popen(
-                self._cmd,
+                command,
                 stdout=slave_fd, stderr=slave_fd,
                 stdin=subprocess.DEVNULL,
                 env=env, close_fds=True,
             )
-        except FileNotFoundError as e:
+        except OSError as e:
             os.close(master_fd)
             os.close(slave_fd)
-            self._cleanup()
-            self.done.emit(False, str(e))
-            return
+            lines.append(str(e))
+            return False
 
         os.close(slave_fd)  # parent doesn't need the slave end
         self._proc = proc
@@ -3018,7 +3027,6 @@ class UpdateRunner(QThread):
             except Exception:
                 pass
 
-        lines: list[str] = []
         buf = ""
         while True:
             try:
@@ -3060,11 +3068,8 @@ class UpdateRunner(QThread):
             pass
 
         proc.wait()
-        self._cleanup()
-        if self._killed:
-            lines.append("Cancelled by user.")
-        self.done.emit(proc.returncode == 0 and not self._killed,
-                       "\n".join(lines[-80:]))
+        self._proc = None
+        return proc.returncode == 0
 
     def terminate(self) -> None:  # type: ignore[override]
         """Ask the installer to stop (Cancel button / watchdog).
@@ -8683,10 +8688,59 @@ class UpdateWindow(QMainWindow):
         """The primary footer button: install what is selected."""
         self.start_update()
 
+    def _is_aur_update(self, name: str) -> bool:
+        # The checker's source is authoritative; release-note fetchers
+        # may update the displayed repo using an older sync database.
+        return any(p["name"] == name and p.get("repo") == "aur"
+                   for p in self._updates)
+
+    def _repository_preview(self, extra: list[str] | None = None) -> list[str]:
+        return list(dict.fromkeys([
+            *(p["name"] for p in self._updates if p.get("repo") != "aur"),
+            *(extra or []),
+        ]))
+
+    def _confirm_full_upgrade(self, repo: list[str], aur: list[str],
+                              selected: list[str],
+                              overwrite: str | None = None) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle("Review system upgrade")
+        box.setIcon(QMessageBox.Icon.Question)
+        unselected = [name for name in repo if name not in selected]
+        summary = (
+            "Repository packages must be upgraded together. "
+            "The list is based on the last check and can change after refresh."
+        )
+        if unselected:
+            summary += (f" This includes {len(unselected)} repository "
+                        "update(s) outside your selection.")
+        if aur:
+            summary += (" Selected AUR packages will be updated only after "
+                        "the repository upgrade succeeds.")
+        if overwrite:
+            summary += " The listed conflicting files may be replaced."
+        def package_list(names: list[str]) -> str:
+            return "\n".join("  • " + n for n in names) or "  None"
+        box.setText(summary)
+        # Keep a short list directly visible and a long one scrollable.
+        details = ("Repository updates from last check:\n" + package_list(repo)
+                   + "\n\nSelected AUR packages:\n" + package_list(aur))
+        if overwrite:
+            details += "\n\nFiles to replace:\n" + package_list(overwrite.split(","))
+        if len(repo) + len(aur) <= 8 and not overwrite:
+            box.setInformativeText(details)
+        else:
+            box.setDetailedText(details)
+        start = box.addButton("Upgrade system", QMessageBox.ButtonRole.AcceptRole)
+        cancel = box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        return box.clickedButton() is start
+
     def start_update(self, ignore: list[str] | None = None) -> None:
-        if self._single is not None:
+        if self._updating or self._single is not None:
             self._set_status(
-                "A single-package install is still running — please wait…",
+                "An update is still running — please wait…",
                 "info")
             return
         if self._rechecker is not None and self._rechecker.isRunning():
@@ -8700,16 +8754,27 @@ class UpdateWindow(QMainWindow):
             self._set_status(
                 "A removal is still running — please wait…", "info")
             return
-        safe_names = self._model.checked_names()
-        if not safe_names:
+        selected = self._model.checked_names()
+        if not selected:
             return
-        if ignore:
-            self._ignored_names.update(ignore)
-        # An explicitly selected package is never ignored: ticking a
-        # skipped row again is how the user asks for it after all, so it
-        # leaves the skip list for good — and is never reported as skipped.
-        self._ignored_names.difference_update(safe_names)
-        effective_ignore = sorted(self._ignored_names)
+        ignored = (self._ignored_names | set(ignore or [])) - set(selected)
+        if any(not self._is_aur_update(name) for name in ignored):
+            self._set_status(
+                "Resolve the repository conflict before retrying the system upgrade.",
+                "error")
+            return
+        aur_targets = [name for name in selected if self._is_aur_update(name)]
+        repo_targets = [name for name in selected if name in self._auto_added
+                        and not self._is_aur_update(name)]
+        repo = self._repository_preview(
+            [name for name in selected if not self._is_aur_update(name)])
+        if not self._confirm_full_upgrade(repo, aur_targets, selected,
+                                          self._overwrite):
+            self._overwrite = None
+            return
+        safe_names = list(dict.fromkeys([*selected, *repo]))
+        self._ignored_names = ignored
+        effective_ignore = sorted(ignored)
         self._updating = True
         self._retry_mode = False
         if safe_names != self._last_run_names:
@@ -8770,8 +8835,9 @@ class UpdateWindow(QMainWindow):
         self._anim.start()
 
         self._runner = UpdateRunner(
-            self._aur_helper, safe_names, overwrite=self._overwrite,
-            ignore=effective_ignore or None)
+            self._aur_helper, overwrite=self._overwrite,
+            aur_targets=aur_targets, repo_targets=repo_targets)
+        self._overwrite = None
         self._log_action(
             f"Installing {n} update{'s' if n != 1 else ''}: "
             f"{', '.join(safe_names)}"
@@ -9092,6 +9158,7 @@ class UpdateWindow(QMainWindow):
         # rows, no red error, no retry mode, no notification.
         kind = classify_update_failure(output)[0]
         if kind == "cancelled":
+            repo_completed = getattr(self._runner, "repo_completed", False)
             self._updating = False
             self._release_thread("_runner")
             self._retry_mode = False
@@ -9111,8 +9178,11 @@ class UpdateWindow(QMainWindow):
             self._stat_ready.set_value(str(n_left))
             self._stat_ready.set_caption("ready to install")
             self._stat_ready.set_accent(_positive_hex())
-            self._set_status("Update cancelled — nothing was changed.",
-                             "info")
+            self._set_status(
+                "AUR update cancelled. Repository upgrade completed; check the log."
+                if repo_completed else "Update cancelled; check the log for changes."
+                if self._done_names else "Update cancelled — nothing was changed.",
+                "info")
             self._log_action("Update cancelled")
             self._show_cancel(False)
             self._cancel_btn.setEnabled(True)
@@ -9125,9 +9195,8 @@ class UpdateWindow(QMainWindow):
         self._retry_mode = True
         self._watchdog.stop()
 
-        # Seamless path: a dependency conflict is structural, so retrying
-        # the same set can only fail again. Drop the blockers (or pull in
-        # their locked companions) and rerun the rest without asking.
+        # Dependency recovery may propose companions or skip AUR blockers.
+        # Every changed plan still requires the system upgrade confirmation.
         if self._auto_retry_dependency_failure(kind, output):
             return
 
@@ -9254,17 +9323,15 @@ class UpdateWindow(QMainWindow):
                             output: str) -> str:
         """A copy-paste command for a failure the app could not resolve.
 
-        Tailored per failure kind: --overwrite only for file conflicts,
-        never for dependency or version issues (where it changes nothing
-        and misleads).
+        Keep recovery advice within a full repository upgrade.
         """
         if not failed_names or kind == "cancelled":
             return ""
         names = " ".join(failed_names)
         header = "Manual fix (run in a terminal):\n"
         if kind == "file-conflict":
-            cmd = f"sudo pacman -S {names} --overwrite '*'"
-            note = ""
+            cmd = "sudo pacman -Syu"
+            note = "\n# Check which package owns the conflicting files before retrying.\n"
         elif kind == "dependency":
             # Include version-locked companions the user may need to move
             # together (e.g. kernel + nvidia-open, or a pinner that has
@@ -9276,7 +9343,7 @@ class UpdateWindow(QMainWindow):
                     if n not in failed_names and n not in extras:
                         extras.append(n)
             together = names + (" " + " ".join(extras) if extras else "")
-            cmd = f"sudo pacman -S {together}"
+            cmd = f"sudo pacman -Syu {together}"
             note = (
                 "\n"
                 "# If this is a version-locked pair (kernel/modules, "
@@ -9299,10 +9366,10 @@ class UpdateWindow(QMainWindow):
             note = ""
         elif kind == "busy":
             cmd = ("# Wait for the other package manager to finish, then:\n"
-                   f"sudo pacman -S {names}")
+                   f"sudo pacman -Syu {names}")
             return header + cmd + "\n\n"
         else:
-            cmd = f"sudo pacman -S {names}"
+            cmd = f"sudo pacman -Syu {names}"
             note = ""
         return header + f"  {cmd}{note}\n"
 
@@ -9310,12 +9377,9 @@ class UpdateWindow(QMainWindow):
                                        output: str) -> bool:
         """Seamlessly rerun a dependency-blocked update without the blocker.
 
-        No dialog: the same selection can only fail the same way, so the
-        run restarts on its own — with the locked companion ticked in if
-        it has a pending update, otherwise with the conflicting packages
-        dropped. Each retry strictly changes the selection (one package
-        in or out), so this always terminates. Returns True when a new
-        run was started.
+        Adjust the proposed selection, then require a new confirmation.
+        Only AUR packages can be dropped from an upgrade. Returns True
+        when an approved retry started.
         """
         if kind != "dependency":
             return False
@@ -9359,7 +9423,7 @@ class UpdateWindow(QMainWindow):
                 self._refresh_selection_ui()
                 self._log_action(
                     f"Updating {', '.join(included)} together with the "
-                    "packages that need them — retrying automatically")
+                    "packages that need them — review before retrying")
                 self.start_update()
                 return self._updating
         skip = dep_conflict_skip_packages(output, selected)
@@ -9375,13 +9439,12 @@ class UpdateWindow(QMainWindow):
                 if name in selected_set and name not in skip:
                     skip.append(name)
         rest = remaining_after_skip(selected, skip)
-        if not skip or not rest:
+        if not skip or not rest or any(not self._is_aur_update(n) for n in skip):
             return False
         self._model.uncheck_names(skip)
         self._refresh_selection_ui()
         self._log_action(
-            f"Skipping {', '.join(skip)} — updating the rest "
-            "automatically")
+            f"Skipping {', '.join(skip)} — review the remaining updates")
         self.start_update(ignore=skip)
         return self._updating
 
@@ -9419,6 +9482,8 @@ class UpdateWindow(QMainWindow):
                 skip = _failed_package_names(output, selected)
         else:
             skip = _failed_package_names(output, selected)
+        if any(not self._is_aur_update(n) for n in skip):
+            skip = []
         rest = remaining_after_skip(selected, skip)
         if not together and (not skip or not rest):
             return False
@@ -9463,7 +9528,7 @@ class UpdateWindow(QMainWindow):
                 f"Updating {', '.join(together)} together with the "
                 "failing packages — retrying")
             self.start_update()
-            return True
+            return self._updating
         if skip_btn is None or clicked is not skip_btn:
             return False
         self._model.uncheck_names(skip)
@@ -9471,7 +9536,7 @@ class UpdateWindow(QMainWindow):
         self._log_action(
             f"Skipping {', '.join(skip)} — updating the rest")
         self.start_update(ignore=skip)
-        return True
+        return self._updating
 
     def _maybe_offer_overwrite_retry(self, kind: str, output: str,
                                        single_name: str | None = None) -> bool:
@@ -9479,9 +9544,16 @@ class UpdateWindow(QMainWindow):
         if kind != "file-conflict":
             return False
         pkgs, files = extract_file_conflicts(output)
-        shown = "\n".join(f"  • {f}" for f in files[:8])
-        if len(files) > 8:
-            shown += f"\n  • …and {len(files) - 8} more"
+        paths = list(dict.fromkeys(
+            f.lstrip("/") for f in files
+            if re.fullmatch(r"/[\w./+@=-]+", f) and ".." not in f.split("/")
+        ))
+        if not paths:
+            return False
+        overwrite = ",".join(paths)
+        shown = "\n".join(f"  • /{path}" for path in paths[:8])
+        if len(paths) > 8:
+            shown += f"\n  • …and {len(paths) - 8} more"
         who = ", ".join(pkgs) if pkgs else "the failing package(s)"
         box = QMessageBox(self)
         box.setWindowTitle("Files already exist on disk")
@@ -9490,16 +9562,16 @@ class UpdateWindow(QMainWindow):
             f"{who} can't install because these files already exist:\n\n"
             f"{shown}\n\n"
             "This usually follows a pip install into system paths.\n"
-            "Retry with “--overwrite '*'” to let pacman replace them?"
+            "Retry and allow pacman to replace only the listed paths?"
         )
         retry_btn = box.addButton("Retry with --overwrite", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Not Now", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         if box.clickedButton() is retry_btn:
             if single_name is not None:
-                self._run_single(single_name, overwrite="*")
+                self._run_single(single_name, overwrite=overwrite)
             else:
-                self._overwrite = "*"
+                self._overwrite = overwrite
                 self.start_update()
             return True
         return False
@@ -9592,7 +9664,7 @@ class UpdateWindow(QMainWindow):
             self._run_single(name)
 
     def _run_single(self, name: str, overwrite: str | None = None) -> None:
-        """Install exactly one package (retry a failure, or install-anyway)."""
+        """Retry a package without bypassing the full repository upgrade."""
         if self._updating or self._single is not None:
             self._set_status(
                 "Another install is already running — please wait…", "info")
@@ -9600,6 +9672,16 @@ class UpdateWindow(QMainWindow):
         if self._rechecker is not None and self._rechecker.isRunning():
             self._set_status(
                 "A check is still running — please wait…", "info")
+            return
+        if any(getattr(self, attr, None) is not None
+               for attr in ("_lib_uninstaller", "_remover")):
+            self._set_status("A removal is still running — please wait…", "info")
+            return
+        is_aur = self._is_aur_update(name)
+        aur_targets = [name] if is_aur else []
+        repo_targets = [] if is_aur else [name]
+        repo = self._repository_preview(repo_targets)
+        if not self._confirm_full_upgrade(repo, aur_targets, [name], overwrite):
             return
         self._single_name = name
         self._single_overwrite = overwrite
@@ -9609,14 +9691,16 @@ class UpdateWindow(QMainWindow):
         self._stuck_warned = False
         self._watchdog.start()
         self._show_log()
-        self._set_status(f"Installing {name}…", "info")
+        self._set_status(f"Starting system upgrade for {name}…", "info")
         self._log_action(
-            f"Installing {name}" + (" with --overwrite" if overwrite else ""))
+            f"Starting system upgrade for {name}"
+            + (" with --overwrite" if overwrite else ""))
         self._show_cancel(True)
         self._cancel_btn.setEnabled(True)
         self._recheck_btn.setEnabled(False)
         self._single = UpdateRunner(
-            self._aur_helper, [name], overwrite=overwrite)
+            self._aur_helper, overwrite=overwrite,
+            aur_targets=aur_targets, repo_targets=repo_targets)
         self._single.line.connect(self._on_log_line)
         self._single.conflict.connect(self._on_live_conflict)
         self._single.done.connect(self._on_single_done)
@@ -9624,6 +9708,7 @@ class UpdateWindow(QMainWindow):
 
     def _on_single_done(self, success: bool, output: str) -> None:
         name = self._single_name or ""
+        repo_completed = getattr(self._single, "repo_completed", False)
         self._release_thread("_single")
         self._single_name = None
         self._anim.stop()
@@ -9661,8 +9746,10 @@ class UpdateWindow(QMainWindow):
             # no failure UI at all.
             self._model.set_state(name, "idle")
             self._hide_failure_ui()
-            self._set_status(f"{name} install cancelled — nothing was "
-                             "changed.", "info")
+            self._set_status(
+                f"{name} install cancelled. Repository upgrade completed; check the log."
+                if repo_completed else f"{name} install cancelled; check the log for changes.",
+                "info")
             self._log_action(f"{name} install cancelled")
             self._show_cancel(False)
             self._cancel_btn.setEnabled(True)
