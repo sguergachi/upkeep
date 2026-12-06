@@ -260,18 +260,24 @@ class TestWindow:
         assert window._view_buttons["updates"].text() == "Updates (4)"
         assert not window._view_buttons["updates"].isEnabled()
         assert "Checking for updates" in window._sub.text()
-        # The list knows it is loading, but rows are on screen, so the
-        # placeholder stays out of their way.
+        # The list clears itself and says Loading — never the rows it is
+        # replacing (AGENTS.md) — while the tab, the cells and the
+        # footer keep the numbers they had, so nothing above it moves.
         assert window._loading is True
-        assert not window._empty_state.isVisible()
+        assert window._list.model().rowCount() == 0   # the list is cleared
+        assert window._model.rowCount() == 4          # the data is kept
+        assert window._empty_state.isVisible()
+        assert window._empty_title.text() == "Loading…"
         return window._rechecker
 
     def test_reclick_updates_tab_checks_now(self, window, qapp, monkeypatch):
         checker = self._stage_recheck(window, monkeypatch)
         assert isinstance(checker, FakeChecker)
-        # Second click while checking is ignored (same checker).
+        # Second click while checking is ignored (same checker) — and
+        # says so: a press that does nothing at all reads as dead.
         window._switch_view("updates")
         assert window._rechecker is checker
+        assert "already running" in window._sub.text()
         fresh = [
             {"name": "newpkg", "old": "1-1", "new": "2-1", "repo": "extra"},
             {"name": "aur-new", "old": "1-1", "new": "1.1-1", "repo": "aur"},
@@ -391,6 +397,34 @@ class TestWindow:
         assert all(window._model.item(r)["state"] == "done"
                    for r in (0, 1, 3))
         assert window._model.item(2)["state"] == "idle"  # compromised untouched
+
+    def test_success_hands_the_window_back(self, window, qapp, monkeypatch):
+        # A run that succeeds used to leave _updating set: the window
+        # closed itself two seconds later, so nobody noticed — and every
+        # later Refresh was refused with "An install is still running",
+        # so the list never re-checked and never cleared.
+        monkeypatch.setattr(app, "verify_upgraded", lambda expected: [])
+        monkeypatch.setattr(app, "UpdateChecker", FakeChecker)
+        monkeypatch.setattr(app, "InfoFetcher", FakeInfoFetcher)
+        monkeypatch.setattr(app, "load_pkg_info_cache", lambda: {})
+        window.start_update()
+        assert window._updating is True
+        window._on_update_done(True, "")
+        qapp.processEvents()
+        assert window._updating is False
+        assert window._runner is None
+        # Refresh is not refused any more: the check starts, and the
+        # list clears itself and says Loading while it runs.
+        window._recheck_btn.click()
+        qapp.processEvents()
+        assert isinstance(window._rechecker, FakeChecker)
+        assert window._list.model().rowCount() == 0
+        assert window._empty_state.isVisible()
+        assert window._empty_title.text() == "Loading…"
+        window._rechecker.no_updates.emit()
+        qapp.processEvents()
+        assert window._recheck_btn.isEnabled()
+        assert "up to date" in window._sub.text()
 
     def test_failure_marks_named_rows(self, window):
         window._safe_names = ["konsole", "aur-pkg"]
@@ -1922,11 +1956,18 @@ class TestNoLayoutShifts:
         qapp.processEvents()
         before = self._snap(window)
 
-        # With rows on screen a refresh changes nothing but the status
-        # line: no placeholder, no movement.
+        # With rows on screen a refresh clears the list and says Loading
+        # inside the same frame — and nothing around it moves: the tab
+        # count, the stat cells and the footer keep their numbers.
+        n = window._model.rowCount()
         window._recheck_updates()
         qapp.processEvents()
-        assert not window._empty_state.isVisible()
+        assert window._list.model().rowCount() == 0   # the list is cleared
+        assert window._model.rowCount() == n          # the data is kept
+        assert window._empty_state.isVisible()
+        assert window._empty_title.text() == "Loading…"
+        assert window._empty_label.text() == "Checking for updates…"
+        assert window._view_buttons["updates"].text() == f"Updates ({n})"
         assert self._snap(window) == before
 
         # Empty list, then refresh: the box itself says it is loading…
@@ -2154,6 +2195,76 @@ class TestPlaceholdersEverywhere:
         assert window._sec_empty.isVisible()
         assert window._sec_empty.title.text() == "Not scanned yet"
         assert "Run a scan" in window._sec_empty.body.text()
+
+
+class TestRefreshNeverSilent:
+    """A Refresh press that cannot start work says so — never nothing.
+
+    Each page refuses a second worker while one is under way; the press
+    still has to answer (the list clears, the box says Loading, the line
+    names the work already running) or the button reads as dead.
+    """
+
+    class _Busy(QObject):
+        """A worker that reports itself running: a second one is a bug."""
+
+        done = pyqtSignal(list)
+        finished = pyqtSignal()
+        progress = pyqtSignal(int, str)
+
+        def isRunning(self):
+            return True
+
+        def wait(self, ms=0):
+            return True
+
+        def start(self):
+            raise AssertionError("started a second worker")
+
+        def requestInterruption(self):
+            pass
+
+    def test_obsolete_rescan_says_so_when_a_scan_is_running(
+            self, window, qapp, monkeypatch):
+        # Deterministic: the tab's own preload may not report back
+        # mid-assert (it would release whatever checker is installed).
+        monkeypatch.setattr(app.ObsoleteChecker, "start",
+                            lambda self: None)
+        window._switch_view("obsolete")
+        qapp.processEvents()
+        window._obs_loaded = False
+        window._on_obs_preload_done(["old-pkg"])     # one scan's cards
+        assert window._obs_cards
+        busy = self._Busy()
+        window._obs_checker = busy
+        window._obs_refresh_btn.click()
+        # The press clears the stale cards for Loading, says so on the
+        # line, and leaves the scan that is already running to fill the
+        # view back in.
+        assert window._obs_checker is busy
+        assert window._obs_cards == {}
+        assert window._obs_empty.isVisible()
+        assert window._obs_empty.title.text() == "Loading…"
+        assert window._obs_footer_label.text() == "Loading…"
+        assert not window._obs_remove_btn.isEnabled()
+        assert "already running" in window._loads["obsolete"]
+        window._on_obs_preload_done(["new-pkg"])     # that scan answers
+        assert set(window._obs_cards) == {"new-pkg"}
+        assert window._obs_remove_btn.isEnabled()
+
+    def test_library_refresh_says_so_when_a_read_is_running(
+            self, window, qapp):
+        window._switch_view("library")
+        qapp.processEvents()            # drain any read the tab started
+        busy = self._Busy()
+        window._lib_loader = busy
+        window._lib_loaded = False
+        window._lib_refresh_btn.click()
+        assert window._lib_loader is busy    # never a second read
+        assert window._lib_loading is True
+        assert window._lib_empty.isVisible()
+        assert window._lib_empty.title.text() == "Loading…"
+        assert "already running" in window._loads["library"]
 
 
 class TestEmptyState:

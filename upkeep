@@ -6499,6 +6499,11 @@ class UpdateWindow(QMainWindow):
 
         self._set_idle_header(n_cached)
         self._model = PackageModel(updates, cached_info)
+        # What the view shows while a check runs: no rows, so the box
+        # says Loading over a cleared list. The real model stays as it
+        # is — every count above keeps its number until the new results
+        # land (see _recheck_updates).
+        self._blank_model = PackageModel([], {})
         self._list = QListView()
         self._list.setObjectName("package-list")
         self._list.setModel(self._model)
@@ -7295,10 +7300,14 @@ class UpdateWindow(QMainWindow):
             # "Checked just now" goes stale; re-derive it. Never over a
             # live status message, which owns the line while it is up.
             self._set_idle_header(0)
-        if rows:
-            self._empty_state.hide_state()
-        elif self._loading:
+        if self._loading:
+            # A check is in flight: the view is cleared and this box is
+            # what stands in for the rows. The counts above still read
+            # the real model, so they hold the last known numbers
+            # (see _recheck_updates).
             self._empty_state.show_loading("Checking for updates…")
+        elif rows:
+            self._empty_state.hide_state()
         elif filtered:
             # Keep the frame: the filter box is how you get back.
             source = self._model.filter_source()
@@ -7350,7 +7359,12 @@ class UpdateWindow(QMainWindow):
                 "An install is still running — please wait…", "info")
             return
         if self._rechecker is not None and self._rechecker.isRunning():
-            return  # already checking
+            # Say so: a click that does nothing at all reads as a dead
+            # button. The list is already cleared and Loading — the line
+            # is what this press has to add.
+            self._set_status("A check is already running — please wait…",
+                             "info")
+            return
         self._release_thread("_rechecker")
         self._log_action("Checking for updates…")
         self._set_status("Checking for updates…", "info")
@@ -7363,10 +7377,15 @@ class UpdateWindow(QMainWindow):
         self._set_progress_state("active")
         self._progress.setRange(0, 0)  # busy
         self._progress.setFormat("")
-        # The list reports that it is working — but only when it has
-        # nothing to show; over live rows the status line says it
-        # (see _refresh_empty_state).
+        # The list clears itself and says Loading — a list that is
+        # loading shows Loading, never the rows it is replacing
+        # (AGENTS.md). The view swaps to the blank model while the real
+        # one keeps every row behind it, so the tab count, the stat cells
+        # and the selection all hold their numbers: nothing above the
+        # list moves when the results land (see _refresh_empty_state).
         self._loading = True
+        self._close_detail()
+        self._list.setModel(self._blank_model)
         self._refresh_empty_state()
         self._rechecker = UpdateChecker(self._aur_helper)
         self._rechecker.updates_found.connect(self._on_recheck_found)
@@ -7564,20 +7583,46 @@ class UpdateWindow(QMainWindow):
         Kept as a convenience entry point; the actual scan runs in the
         background like every other list load.
         """
-        self._obs_loaded = False
-        self._load_obsolete_async()
+        self._refresh_obsolete()
+
+    def _clear_obsolete_view(self) -> None:
+        """Drop the last scan's cards so the box reads Loading instead.
+
+        A list that is loading shows Loading, never the rows it is
+        replacing (AGENTS.md): the cards, the footer count and the
+        Remove action all step aside until the scan answers, and the
+        tab badge keeps its number (it only reads a loaded list, see
+        _update_view_badges).
+        """
+        for card in self._obs_cards.values():
+            self._obs_lay.removeWidget(card)
+            card.deleteLater()
+        self._obs_cards = {}
+        self._obs_empty.show_loading(
+            "Looking for packages no repository provides…")
+        self._obs_footer_label.setText("Loading…")
+        self._obs_remove_btn.setEnabled(False)
 
     def _refresh_obsolete(self) -> None:
         """Rescan for packages no repository provides (never on this thread)."""
-        if self._obs_checker is not None and self._obs_checker.isRunning():
-            return
-        self._log_action("Rescanning for obsolete packages…")
+        running = (self._obs_checker is not None
+                   and self._obs_checker.isRunning())
+        if not running:
+            self._log_action("Rescanning for obsolete packages…")
         self._obs_loaded = False
-        self._set_load_status("obsolete",
-                              "Looking for packages no repository provides…")
-        if not self._obs_cards:
-            self._obs_empty.show_loading(
-                "Looking for packages no repository provides…")
+        # Clear either way: a press that finds a scan already running
+        # still says so instead of doing nothing at all, and the cards
+        # on screen are the previous scan's either way.
+        self._clear_obsolete_view()
+        # The line reports the scan that is actually under way — the
+        # press that could not start one says so rather than silently
+        # doing nothing (a load owns the line, see _render_resting_status).
+        self._set_load_status(
+            "obsolete",
+            "A scan is already running — please wait…" if running
+            else "Looking for packages no repository provides…")
+        if running:
+            return      # its done signal fills the view (see below)
         self._load_obsolete_async()
 
     def _load_obsolete_async(self) -> None:
@@ -7669,6 +7714,11 @@ class UpdateWindow(QMainWindow):
 
     def _run_security_scan(self) -> None:
         if self._sec_scanner is not None and self._sec_scanner.isRunning():
+            # Say so: a press that does nothing at all reads as a dead
+            # button. The running scan keeps the line after this — its
+            # next progress report is the more interesting message.
+            self._set_status("A scan is already running — please wait…",
+                             "info")
             return
         self._sec_scan_btn.setEnabled(False)
         self._set_status("Scanning installed packages against known "
@@ -7881,6 +7931,14 @@ class UpdateWindow(QMainWindow):
         actions, not the window's own housekeeping.
         """
         if self._lib_loader is not None and self._lib_loader.isRunning():
+            # Say so instead of doing nothing: a press that changes
+            # nothing at all reads as a dead button. The box already
+            # says Loading — the line is what this press adds (a load
+            # owns it until the next progress or the done signal).
+            self._lib_loading = True
+            self._refresh_library_summary()
+            self._set_load_status("library",
+                                  "A read is already running — please wait…")
             return
         self._lib_loaded = False
         self._lib_loading = True
@@ -9121,6 +9179,15 @@ class UpdateWindow(QMainWindow):
             for name in self._safe_names:
                 self._model.set_state(name, "done")
             self._installing_row = None
+            # The run is over: hand the window back. This path used to
+            # end by closing the window two seconds later, which made the
+            # reset unnecessary; the window now stays open, so a stuck
+            # flag would refuse every later Refresh and Update with
+            # "An install is still running" — the list never re-checks,
+            # so it never clears — and would strand the removals queued
+            # behind a run that has already finished.
+            self._updating = False
+            self._release_thread("_runner")
             self._progress.setRange(0, max(n_total, 1))
             self._progress.setValue(n_total)
             self._set_progress_state("ok")
@@ -9149,6 +9216,9 @@ class UpdateWindow(QMainWindow):
                    if skipped_names else ""))
             # Keep the window open so the result stays visible; the user
             # can close it when ready. Queued removals also need it alive.
+            # The primary button was switched off for the run — put it
+            # back the way the failure path does.
+            self._refresh_selection_ui()
             self._drain_pending_removals()
             return
 
