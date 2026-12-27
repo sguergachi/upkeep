@@ -1,7 +1,6 @@
 [Unit]
 Description=Upkeep software updater tray app
 After=graphical-session.target network-online.target
-Wants=graphical-session.target
 
 [Service]
 Type=simple

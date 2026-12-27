@@ -1,11 +1,13 @@
 [Unit]
 Description=Start Upkeep after login
-Requires=upkeep.service
+# Lives and dies with the graphical session. It must never pull that session up
+# itself: at boot that starts every autostart app before there is a display.
+PartOf=graphical-session.target
 
 [Timer]
 # Start 5 minutes after the graphical session starts
-OnStartupSec=5min
+OnActiveSec=5min
 # App handles its own periodic checks internally
 
 [Install]
-WantedBy=timers.target
+WantedBy=graphical-session.target
