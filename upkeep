@@ -1705,6 +1705,10 @@ def verify_upgraded(expected: dict[str, str]) -> list[tuple[str, str, str]]:
     Returns [(name, installed, expected)] for packages that did NOT reach
     the expected version — e.g. a stale sync DB caused a same-version
     reinstall that still exits 0. Empty dict/unknown packages are skipped.
+
+    A package that is already NEWER than the expected version is not a
+    failure: it means the sync DB's expectation was stale (older than what
+    is installed), not that the install fell behind.
     """
     pending = {n: v for n, v in (expected or {}).items() if n and v}
     if not pending:
@@ -1719,8 +1723,25 @@ def verify_upgraded(expected: dict[str, str]) -> list[tuple[str, str, str]]:
         parts = line.split()
         if len(parts) >= 2:
             installed[parts[0]] = parts[1]
-    return [(n, installed.get(n, "(missing)"), v)
-            for n, v in pending.items() if installed.get(n) != v]
+    stale = []
+    for n, v in pending.items():
+        have = installed.get(n)
+        if have is None:
+            stale.append((n, "(missing)", v))
+        elif have != v:
+            # Only stale when the installed version is behind the target.
+            # A newer installed version means the DB expectation was stale,
+            # not the install — the package is already past the target.
+            try:
+                cmp = _run(["vercmp", have, v],
+                           capture_output=True, text=True, timeout=5)
+                behind = int((cmp.stdout or "0").strip()) < 0
+            except Exception:
+                # Can't compare — keep the conservative mismatch report.
+                behind = True
+            if behind:
+                stale.append((n, have, v))
+    return stale
 
 
 def extract_file_conflicts(output: str) -> tuple[list[str], list[str]]:
