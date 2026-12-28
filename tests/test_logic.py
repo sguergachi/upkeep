@@ -292,23 +292,36 @@ class TestLogNoise:
 
 
 class TestVerifyUpgraded:
-    def _run(self, monkeypatch, stdout):
+    def _run(self, monkeypatch, stdout, vercmp_out="0"):
         import subprocess as sp
 
         class R:
             returncode = 0
 
-            def __init__(self):
-                self.stdout = stdout
+            def __init__(self, out):
+                self.stdout = out
 
-        monkeypatch.setattr(app.subprocess, "run",
-                            lambda *a, **k: R())
+        def fake_run(cmd, *a, **k):
+            if cmd and cmd[0] == "vercmp":
+                # vercmp <installed> <expected>
+                return R(vercmp_out)
+            return R(stdout)
+
+        monkeypatch.setattr(app.subprocess, "run", fake_run)
         return app.verify_upgraded
 
     def test_mismatch_detected(self, monkeypatch):
-        verify = self._run(monkeypatch, "fzf 0.74.3-1.1\n")
+        # installed is older than expected -> stale DB reinstall
+        verify = self._run(monkeypatch, "fzf 0.74.3-1.1\n", vercmp_out="-1\n")
         assert verify({"fzf": "0.74.4-1.1"}) == [
             ("fzf", "0.74.3-1.1", "0.74.4-1.1")]
+
+    def test_newer_than_expected_not_stale(self, monkeypatch):
+        # Installed is NEWER than the DB's expected version: the DB is
+        # stale, but the package is already past the target — not a failure.
+        verify = self._run(monkeypatch, "python-filelock 4.5.0-1\n",
+                           vercmp_out="1\n")
+        assert verify({"python-filelock": "4.4.2-1"}) == []
 
     def test_match_clean(self, monkeypatch):
         verify = self._run(monkeypatch, "fzf 0.74.4-1.1\n")
